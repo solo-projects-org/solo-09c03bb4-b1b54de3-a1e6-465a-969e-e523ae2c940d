@@ -33,11 +33,16 @@ def create_app(db_path=None):
         except (TypeError, ValueError):
             return False
 
-    def latest_upload(db, biz_date, kind):
-        return db.execute(
-            "SELECT * FROM uploads WHERE biz_date=? AND kind=? ORDER BY id DESC LIMIT 1",
-            (biz_date, kind),
-        ).fetchone()
+    def latest_uploads(db, biz_date):
+        """同一时点快照取当日最新两表(单条 SQL, 并发下两表不会读到不同时点)。"""
+        rows = db.execute(
+            "SELECT u.* FROM uploads u"
+            " JOIN (SELECT kind, MAX(id) AS id FROM uploads WHERE biz_date=?"
+            "       GROUP BY kind) t ON u.id = t.id",
+            (biz_date,),
+        ).fetchall()
+        by_kind = {r["kind"]: r for r in rows}
+        return by_kind.get("departures"), by_kind.get("receipts")
 
     def latest_reconciliation(db, biz_date):
         return db.execute(
@@ -45,11 +50,27 @@ def create_app(db_path=None):
             (biz_date,),
         ).fetchone()
 
+    def current_reconciliation(db, biz_date, dep_id, rec_id):
+        """现行两表(指定版本)的最近一次核对。
+
+        页面当前结果与发布资格只认它: 核对记录按所用表版本匹配, 晚到的旧核对
+        (记录号更大但基于旧表版本)不会盖掉现行两表的核对结果。
+        """
+        return db.execute(
+            "SELECT * FROM reconciliations"
+            " WHERE biz_date=? AND departures_upload_id=? AND receipts_upload_id=?"
+            " ORDER BY id DESC LIMIT 1",
+            (biz_date, dep_id, rec_id),
+        ).fetchone()
+
     def run_reconciliation(biz_date):
-        """取同一时点的最新两表核对并落库, 返回 (核对ID, 错误信息)。"""
+        """取同一时点的最新两表核对并落库, 返回 (核对ID, 错误信息)。
+
+        计算期间不持有库锁, 同日更表/重核/发布不受阻; 结果只记录所用表版本,
+        晚落库的旧核对不影响现行两表的核对状态(读取时按版本匹配)。
+        """
         db = get_db()
-        dep = latest_upload(db, biz_date, "departures")
-        rec = latest_upload(db, biz_date, "receipts")
+        dep, rec = latest_uploads(db, biz_date)
         missing = [KIND_LABEL[k] for k, r in (("departures", dep), ("receipts", rec)) if r is None]
         if missing:
             return None, "缺少" + "、".join(missing) + ", 请先上传"
@@ -71,11 +92,15 @@ def create_app(db_path=None):
             flash("日期格式不正确", "error")
             biz_date = datetime.now().date().isoformat()
         db = get_db()
-        dep = latest_upload(db, biz_date, "departures")
-        rec = latest_upload(db, biz_date, "receipts")
+        dep, rec = latest_uploads(db, biz_date)
         latest_recon = latest_reconciliation(db, biz_date)
+        # 现行两表版本的最近一次核对: 当前结果与发布资格只认它
+        current_recon = (
+            current_reconciliation(db, biz_date, dep["id"], rec["id"])
+            if dep and rec else None
+        )
 
-        # 可通过 ?rec= 查看当日某次历史核对, 默认展示最新一次
+        # 可通过 ?rec= 查看当日某次历史核对, 默认展示现行两表的核对结果
         shown = None
         rec_id = request.args.get("rec", type=int)
         if rec_id is not None:
@@ -86,17 +111,11 @@ def create_app(db_path=None):
             if shown is None:
                 flash("核对记录不存在", "error")
         if shown is None:
-            shown = latest_recon
+            shown = current_recon or latest_recon
 
-        # 核对后任一表被更正 -> 核对结果失效, 需重核
-        stale = bool(
-            latest_recon and dep and rec
-            and (latest_recon["departures_upload_id"] != dep["id"]
-                 or latest_recon["receipts_upload_id"] != rec["id"])
-        )
-        can_publish = bool(
-            latest_recon and not stale and latest_recon["status"] == "balanced"
-        )
+        # 核对后任一表被更正(内容相同也算新版本) -> 现行两表无有效核对, 需重核
+        stale = bool(dep and rec and current_recon is None and latest_recon is not None)
+        can_publish = bool(current_recon and current_recon["status"] == "balanced")
         report = db.execute(
             "SELECT * FROM reports WHERE biz_date=?", (biz_date,)
         ).fetchone()
@@ -118,9 +137,10 @@ def create_app(db_path=None):
             rec_rows=json.loads(rec["payload"]) if rec else None,
             recon=shown,
             recon_detail=json.loads(shown["detail"]) if shown else None,
-            recon_is_latest=bool(
-                shown and latest_recon and shown["id"] == latest_recon["id"]
+            recon_is_current=bool(
+                shown and current_recon and shown["id"] == current_recon["id"]
             ),
+            current_recon_id=current_recon["id"] if current_recon else None,
             stale=stale,
             can_publish=can_publish,
             report=report,
@@ -223,21 +243,25 @@ def create_app(db_path=None):
             flash("日期格式不正确", "error")
             return redirect(url_for("index"))
         db = get_db()
-        dep = latest_upload(db, biz_date, "departures")
-        rec = latest_upload(db, biz_date, "receipts")
-        recon = latest_reconciliation(db, biz_date)
+        # 校验与落库放在同一事务: 只认当时的现行两表及其核对结果,
+        # 事务提交前并发的更正/核对不会改变本次判定依据
+        db.execute("BEGIN IMMEDIATE")
+        dep, rec = latest_uploads(db, biz_date)
+        recon = (
+            current_reconciliation(db, biz_date, dep["id"], rec["id"])
+            if dep and rec else None
+        )
+        err = None
         if not dep or not rec:
-            flash("发布失败: 请先上传两张表", "error")
-            return redirect(url_for("index", date=biz_date))
-        if recon is None:
-            flash("发布失败: 尚未核对", "error")
-            return redirect(url_for("index", date=biz_date))
-        if (recon["departures_upload_id"] != dep["id"]
-                or recon["receipts_upload_id"] != rec["id"]):
-            flash("发布失败: 表格在核对后更正过, 需重新核对", "error")
-            return redirect(url_for("index", date=biz_date))
-        if recon["status"] != "balanced":
-            flash("发布失败: 未配平, 不能确认发布", "error")
+            err = "发布失败: 请先上传两张表"
+        elif recon is None:
+            err = ("发布失败: 尚未核对" if latest_reconciliation(db, biz_date) is None
+                   else "发布失败: 表格在核对后更正过, 需重新核对")
+        elif recon["status"] != "balanced":
+            err = "发布失败: 未配平, 不能确认发布"
+        if err:
+            db.rollback()
+            flash(err, "error")
             return redirect(url_for("index", date=biz_date))
 
         detail = json.loads(recon["detail"])
@@ -268,7 +292,8 @@ def create_app(db_path=None):
 
 def main():
     app = create_app()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    # 多线程: 一次核对的计算期间, 同日更表/重核/发布等请求不被阻塞
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), threaded=True)
 
 
 if __name__ == "__main__":

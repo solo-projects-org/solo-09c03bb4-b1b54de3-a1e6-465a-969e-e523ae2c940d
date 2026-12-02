@@ -96,10 +96,13 @@
     <div class="recon">
       <p class="meta">核对 #{{ recon.id }} · {{ recon.created_at }} ·
         依据 出场表#{{ recon.departures_upload_id }} / 收车表#{{ recon.receipts_upload_id }}
-        {% if not recon_is_latest %}<span class="tag">历史记录</span>{% endif %}
+        {% if not recon_is_current %}
+          <span class="tag">历史记录</span>
+          {% if current_recon_id %}· <a href="{{ url_for('index', date=date) }}">现行核对 #{{ current_recon_id }}</a>{% endif %}
+        {% endif %}
       </p>
-      {% if stale and recon_is_latest %}
-        <p class="warn">⚠ 表格在本次核对后已更正, 结果已失效, 需重新核对。</p>
+      {% if stale %}
+        <p class="warn">⚠ 表格在核对后已更正, 此前结果对现行两表已失效, 需重新核对。</p>
       {% endif %}
       <p>出场合计 <b>{{ d.total_out }}</b> 车次 · 收车合计 <b>{{ d.total_in }}</b> 车次</p>
 
@@ -139,7 +142,7 @@
   {% if recent_recons %}
     <p class="meta">最近核对:
       {% for r in recent_recons %}
-        <a href="{{ url_for('index', date=date, rec=r.id) }}">#{{ r.id }} {{ r.created_at }}</a>{% if not loop.last %} · {% endif %}
+        <a href="{{ url_for('index', date=date, rec=r.id) }}">#{{ r.id }} {{ r.created_at }}</a>{% if r.id == current_recon_id %}(现行){% endif %}{% if not loop.last %} · {% endif %}
       {% endfor %}
     </p>
   {% endif %}
@@ -155,7 +158,7 @@
     <p class="hint">发布成功将替换同日旧日报。</p>
   {% else %}
     <button type="button" disabled>确认发布</button>
-    <p class="hint">仅当最新核对为「配平」且两表未再更正时可发布。</p>
+    <p class="hint">仅当现行两表的核对结果为「配平」时可发布; 核对后任一表更正(内容相同也算新版本)需重新核对。</p>
   {% endif %}
 
   {% if report %}

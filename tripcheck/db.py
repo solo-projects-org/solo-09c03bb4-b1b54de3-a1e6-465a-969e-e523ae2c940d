@@ -51,5 +51,7 @@ def close_db(_exc=None):
 def init_db(path):
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
+    # WAL: 读写不互斥, 核对计算/页面读取期间不阻塞同日更表与发布
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.commit()
     conn.close()
