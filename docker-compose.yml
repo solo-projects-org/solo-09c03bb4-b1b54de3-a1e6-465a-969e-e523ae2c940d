@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      TRIPCHECK_DB: /data/tripcheck.db
+      SECRET_KEY: change-me-in-prod
+    volumes:
+      - tripcheck-data:/data
+    restart: unless-stopped
+
+volumes:
+  tripcheck-data:

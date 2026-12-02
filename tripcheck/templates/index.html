@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>渣土车次核对</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>渣土车次核对 · 日报发布</h1>
+  <form method="get" action="{{ url_for('index') }}" class="datebar">
+    <label>业务日期 <input type="date" name="date" value="{{ date }}"></label>
+    <button type="submit">切换日期</button>
+  </form>
+</header>
+
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
+{% endwith %}
+
+<section class="card">
+  <h2>样例试跑</h2>
+  <div class="samples">
+    {% for sid, s in samples.items() %}
+    <form method="post" action="{{ url_for('load_sample') }}">
+      <input type="hidden" name="biz_date" value="{{ date }}">
+      <input type="hidden" name="sample_id" value="{{ sid }}">
+      <button type="submit">{{ s.label }}</button>
+    </form>
+    {% endfor %}
+  </div>
+  <p class="hint">样例会作为 {{ date }} 的两张表载入并立即核对, 可在上方切换日期后再试。</p>
+</section>
+
+<div class="grid2">
+  <section class="card">
+    <h2>出场表(各标段)</h2>
+    {% if dep %}
+      <p class="meta">版本 #{{ dep.id }} · {{ dep.uploaded_at }} · 来源:{{ dep.source }}</p>
+      <table>
+        <tr><th>标段</th><th class="num">车次</th><th>许可去向</th></tr>
+        {% for r in dep_rows %}
+        <tr><td>{{ r.section }}</td><td class="num">{{ r.trips }}</td><td>{{ r.sites | join('、') }}</td></tr>
+        {% endfor %}
+        <tr class="total"><td>合计</td><td class="num">{{ dep_rows | sum(attribute='trips') }}</td><td></td></tr>
+      </table>
+    {% else %}
+      <p class="hint">当日尚未上传出场表。</p>
+    {% endif %}
+    <form method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" class="upload">
+      <input type="hidden" name="kind" value="departures">
+      <input type="hidden" name="biz_date" value="{{ date }}">
+      <label>CSV 文件 <input type="file" name="file" accept=".csv,.txt"></label>
+      <label>或粘贴文本</label>
+      <textarea name="text" rows="4" placeholder="标段,车次,许可去向&#10;一标段,40,东郊消纳场|西郊消纳场"></textarea>
+      <button type="submit">上传 / 更正出场表</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>收车表(各消纳场)</h2>
+    {% if rec %}
+      <p class="meta">版本 #{{ rec.id }} · {{ rec.uploaded_at }} · 来源:{{ rec.source }}</p>
+      <table>
+        <tr><th>消纳场</th><th class="num">收车数</th></tr>
+        {% for r in rec_rows %}
+        <tr><td>{{ r.site }}</td><td class="num">{{ r.count }}</td></tr>
+        {% endfor %}
+        <tr class="total"><td>合计</td><td class="num">{{ rec_rows | sum(attribute='count') }}</td></tr>
+      </table>
+    {% else %}
+      <p class="hint">当日尚未上传收车表。</p>
+    {% endif %}
+    <form method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" class="upload">
+      <input type="hidden" name="kind" value="receipts">
+      <input type="hidden" name="biz_date" value="{{ date }}">
+      <label>CSV 文件 <input type="file" name="file" accept=".csv,.txt"></label>
+      <label>或粘贴文本</label>
+      <textarea name="text" rows="4" placeholder="消纳场,收车数&#10;东郊消纳场,50"></textarea>
+      <button type="submit">上传 / 更正收车表</button>
+    </form>
+  </section>
+</div>
+
+<section class="card">
+  <h2>核对</h2>
+  <form method="post" action="{{ url_for('do_reconcile') }}" class="inline">
+    <input type="hidden" name="biz_date" value="{{ date }}">
+    <button type="submit" {% if not (dep and rec) %}disabled{% endif %}>用当前两表核对</button>
+    {% if not (dep and rec) %}<span class="hint">需先上传两张表</span>{% endif %}
+  </form>
+
+  {% if recon %}
+    {% set d = recon_detail %}
+    <div class="recon">
+      <p class="meta">核对 #{{ recon.id }} · {{ recon.created_at }} ·
+        依据 出场表#{{ recon.departures_upload_id }} / 收车表#{{ recon.receipts_upload_id }}
+        {% if not recon_is_latest %}<span class="tag">历史记录</span>{% endif %}
+      </p>
+      {% if stale and recon_is_latest %}
+        <p class="warn">⚠ 表格在本次核对后已更正, 结果已失效, 需重新核对。</p>
+      {% endif %}
+      <p>出场合计 <b>{{ d.total_out }}</b> 车次 · 收车合计 <b>{{ d.total_in }}</b> 车次</p>
+
+      {% if d.status == 'total_mismatch' %}
+        <p class="bad">✘ 总车次不等, 差额 {{ d.diff }} 车次(出场 − 收车)。请查单更正后重新核对。</p>
+      {% elif d.status == 'balanced' %}
+        <p class="good">✔ 总数相等, 各标段可按许可去向送完全部车次, 且恰好凑齐每个场的收车数:配平。</p>
+      {% else %}
+        <p class="bad">✘ 总数相等但配不平。缺口最大的一组消纳场(缺口相同取场数最少):</p>
+        <div class="grid2">
+          <table>
+            <tr><th>消纳场</th><th class="num">收车数</th></tr>
+            {% for s in d.group_sites %}
+            <tr><td>{{ s.site }}</td><td class="num">{{ s.count }}</td></tr>
+            {% endfor %}
+            <tr class="total"><td>收车合计</td><td class="num">{{ d.required }}</td></tr>
+          </table>
+          <table>
+            <tr><th>可供标段</th><th class="num">车次</th><th>许可去向</th></tr>
+            {% for s in d.supply_sections %}
+            <tr><td>{{ s.section }}</td><td class="num">{{ s.trips }}</td><td>{{ s.sites | join('、') }}</td></tr>
+            {% endfor %}
+            <tr class="total"><td>可供合计</td><td class="num">{{ d.available }}</td><td></td></tr>
+          </table>
+        </div>
+        <p class="bad">缺口 {{ d.deficit }} 车次(收车 {{ d.required }} − 可供 {{ d.available }})。请按上表查单。</p>
+      {% endif %}
+
+      {% if d.unknown_sites %}
+        <p class="warn">⚠ 许可去向中的「{{ d.unknown_sites | join('、') }}」不在收车表中。</p>
+      {% endif %}
+    </div>
+  {% else %}
+    <p class="hint">当日尚未核对。</p>
+  {% endif %}
+
+  {% if recent_recons %}
+    <p class="meta">最近核对:
+      {% for r in recent_recons %}
+        <a href="{{ url_for('index', date=date, rec=r.id) }}">#{{ r.id }} {{ r.created_at }}</a>{% if not loop.last %} · {% endif %}
+      {% endfor %}
+    </p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>发布日报</h2>
+  {% if can_publish %}
+    <form method="post" action="{{ url_for('publish') }}" class="inline">
+      <input type="hidden" name="biz_date" value="{{ date }}">
+      <button type="submit" class="primary">确认发布 {{ date }} 日报</button>
+    </form>
+    <p class="hint">发布成功将替换同日旧日报。</p>
+  {% else %}
+    <button type="button" disabled>确认发布</button>
+    <p class="hint">仅当最新核对为「配平」且两表未再更正时可发布。</p>
+  {% endif %}
+
+  {% if report %}
+    {% set rd = report_detail %}
+    <div class="report">
+      <h3>已发布日报 · {{ rd.biz_date }}</h3>
+      <p class="meta">发布于 {{ rd.published_at }} · 依据核对 #{{ rd.reconciliation_id }} · 总车次 {{ rd.total_out }}</p>
+      <div class="grid2">
+        <table>
+          <tr><th>标段</th><th class="num">车次</th><th>许可去向</th></tr>
+          {% for s in rd.sections %}
+          <tr><td>{{ s.section }}</td><td class="num">{{ s.trips }}</td><td>{{ s.sites | join('、') }}</td></tr>
+          {% endfor %}
+        </table>
+        <table>
+          <tr><th>消纳场</th><th class="num">收车数</th></tr>
+          {% for s in rd.sites %}
+          <tr><td>{{ s.site }}</td><td class="num">{{ s.count }}</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+    </div>
+  {% else %}
+    <p class="hint">当日尚无已发布日报。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>历史日报</h2>
+  {% if report_dates %}
+    <ul>
+      {% for r in report_dates %}
+      <li><a href="{{ url_for('index', date=r.biz_date) }}">{{ r.biz_date }}</a> · 发布于 {{ r.published_at }}</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="hint">暂无已发布日报。</p>
+  {% endif %}
+</section>
+</body>
+</html>
